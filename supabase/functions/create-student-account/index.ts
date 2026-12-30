@@ -36,6 +36,10 @@ function jsonResponse(
   });
 }
 
+function logError(stage: string, error: unknown) {
+  console.error(`[create-student-account] ${stage}`, error);
+}
+
 const supabaseUrl = Deno.env.get("SUPABASE_URL");
 
 const publishableKey = getDefaultKey(
@@ -69,7 +73,11 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: "Method not allowed." }, 405);
   }
 
+  let invitedUserId: string | null = null;
+
   try {
+    console.log("[create-student-account] Request started");
+
     const authorization = req.headers.get("Authorization");
 
     if (!authorization?.startsWith("Bearer ")) {
@@ -99,8 +107,11 @@ Deno.serve(async (req: Request) => {
     } = await supabaseUser.auth.getUser(token);
 
     if (userError || !user) {
+      logError("Authentication failed", userError);
       return jsonResponse({ error: "Invalid user session." }, 401);
     }
+
+    console.log("[create-student-account] Authentication successful");
 
     const body = await req.json();
     const studentId = body.studentId;
@@ -113,6 +124,8 @@ Deno.serve(async (req: Request) => {
     }
 
     // Check Warden profile
+    console.log("[create-student-account] Checking Warden profile");
+
     const { data: profile, error: profileError } =
       await supabaseAdmin
         .from("profiles")
@@ -121,39 +134,49 @@ Deno.serve(async (req: Request) => {
         .maybeSingle();
 
     if (profileError) {
+      logError("Warden profile query failed", {
+        code: profileError.code,
+        message: profileError.message,
+        details: profileError.details,
+        hint: profileError.hint,
+      });
+
       return jsonResponse(
         {
           error: "Warden profile query failed.",
           details: profileError.message,
           code: profileError.code,
-          authenticatedUserId: user.id,
         },
         500
       );
     }
 
     if (!profile) {
+      console.error("[create-student-account] Warden profile not found");
+
       return jsonResponse(
-        {
-          error: "Warden profile not found.",
-          authenticatedUserId: user.id,
-        },
+        { error: "Warden profile not found." },
         403
       );
     }
 
     if (profile.role !== "warden") {
+      console.error("[create-student-account] Invalid Warden role");
+
       return jsonResponse(
         {
           error: "User role is not warden.",
           actualRole: profile.role,
-          authenticatedUserId: user.id,
         },
         403
       );
     }
 
+    console.log("[create-student-account] Warden verified");
+
     // Find assigned hostel
+    console.log("[create-student-account] Checking assigned hostel");
+
     const { data: hostel, error: hostelError } =
       await supabaseAdmin
         .from("hostels")
@@ -162,6 +185,13 @@ Deno.serve(async (req: Request) => {
         .maybeSingle();
 
     if (hostelError) {
+      logError("Hostel query failed", {
+        code: hostelError.code,
+        message: hostelError.message,
+        details: hostelError.details,
+        hint: hostelError.hint,
+      });
+
       return jsonResponse(
         {
           error: "Hostel query failed.",
@@ -179,7 +209,11 @@ Deno.serve(async (req: Request) => {
       );
     }
 
+    console.log("[create-student-account] Hostel verified");
+
     // Find student in assigned hostel
+    console.log("[create-student-account] Checking student record");
+
     const { data: student, error: studentError } =
       await supabaseAdmin
         .from("students")
@@ -189,10 +223,13 @@ Deno.serve(async (req: Request) => {
         .maybeSingle();
 
     if (studentError || !student) {
+      logError("Student query failed", studentError);
+
       return jsonResponse(
         {
           error: "Student not found in your assigned hostel.",
           details: studentError?.message,
+          code: studentError?.code,
         },
         404
       );
@@ -214,7 +251,11 @@ Deno.serve(async (req: Request) => {
       );
     }
 
+    console.log("[create-student-account] Student verified");
+
     // Send invitation
+    console.log("[create-student-account] Sending invitation");
+
     const { data: invitation, error: invitationError } =
       await supabaseAdmin.auth.admin.inviteUserByEmail(email, {
         data: {
@@ -224,6 +265,8 @@ Deno.serve(async (req: Request) => {
       });
 
     if (invitationError || !invitation.user) {
+      logError("Invitation failed", invitationError);
+
       return jsonResponse(
         {
           error:
@@ -234,9 +277,13 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    const invitedUserId = invitation.user.id;
+    invitedUserId = invitation.user.id;
+
+    console.log("[create-student-account] Invitation API succeeded");
 
     // Create student profile
+    console.log("[create-student-account] Creating student profile");
+
     const { error: saveProfileError } =
       await supabaseAdmin
         .from("profiles")
@@ -251,7 +298,15 @@ Deno.serve(async (req: Request) => {
         );
 
     if (saveProfileError) {
+      logError("Student profile creation failed", {
+        code: saveProfileError.code,
+        message: saveProfileError.message,
+        details: saveProfileError.details,
+        hint: saveProfileError.hint,
+      });
+
       await supabaseAdmin.auth.admin.deleteUser(invitedUserId);
+      invitedUserId = null;
 
       return jsonResponse(
         {
@@ -263,7 +318,11 @@ Deno.serve(async (req: Request) => {
       );
     }
 
+    console.log("[create-student-account] Student profile created");
+
     // Link Auth account to student record
+    console.log("[create-student-account] Linking student account");
+
     const { data: linkedStudent, error: linkError } =
       await supabaseAdmin
         .from("students")
@@ -275,17 +334,27 @@ Deno.serve(async (req: Request) => {
         .maybeSingle();
 
     if (linkError || !linkedStudent) {
+      logError("Student account linking failed", linkError);
+
+      await supabaseAdmin
+        .from("profiles")
+        .delete()
+        .eq("id", invitedUserId);
+
       await supabaseAdmin.auth.admin.deleteUser(invitedUserId);
+      invitedUserId = null;
 
       return jsonResponse(
         {
           error: "Could not link the login account to the student record.",
-          details: linkError?.message,
+          details: linkError?.message ?? "No student row was updated.",
           code: linkError?.code,
         },
         500
       );
     }
+
+    console.log("[create-student-account] Student account linked successfully");
 
     return jsonResponse({
       success: true,
@@ -293,8 +362,9 @@ Deno.serve(async (req: Request) => {
       studentName: student.full_name,
       email,
     });
+
   } catch (error) {
-    console.error("Create student account error:", error);
+    logError("Unexpected error", error);
 
     return jsonResponse(
       {
